@@ -1,4 +1,5 @@
 #include "models/qwen4/cuda/kv_fp8_kernels.cuh"
+#include "models/qwen4/cuda/kernels.cuh"
 #include "cuda/kernel_primitives.cuh"
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -6,6 +7,8 @@
 #include <mma.h>
 #include <float.h>
 #include <math.h>
+#include <stdexcept>
+#include <string>
 
 namespace ink {
 namespace {
@@ -40,17 +43,29 @@ __device__ __forceinline__ float q4_fp8_block_max(float v, float* smem) {
     return wg_block_reduce_max_down(v, smem);
 }
 
+// Separate translation unit: its own copy of the YaRN constants (set via set_qwen4_rope_yarn).
+__constant__ float c_q4_fp8_yarn[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+
+void set_qwen4_rope_yarn_fp8(float delta, float low, float inv_span, float mscale) {
+    const float v[4] = {delta, low, inv_span, mscale};
+    cudaError_t e = cudaMemcpyToSymbol(c_q4_fp8_yarn, v, sizeof(v));
+    if (e != cudaSuccess) throw std::runtime_error(std::string("set_qwen4_rope_yarn_fp8: ") + cudaGetErrorString(e));
+}
+
 __device__ __forceinline__ void q4_fp8_apply_rope_pair(
     float& x0, float& x1, int pair_idx, int pos, int rotary_dim, float rope_theta) {
     // Use __powf / range-reduced __sincosf to avoid libdevice slowpath stack frames
     // while keeping full precision for large positions (up to 128K+).
     float freq = exp2f((-2.0f * (float)pair_idx / (float)rotary_dim) * __log2f(rope_theta));
+    freq *= 1.0f + fminf(1.0f, fmaxf(0.0f, ((float)pair_idx - c_q4_fp8_yarn[1]) * c_q4_fp8_yarn[2])) * c_q4_fp8_yarn[0];
     constexpr double kInvTwoPi = 0.15915494309189533577;
     constexpr double kTwoPi    = 6.28318530717958647693;
     double ang = (double)pos * (double)freq;
     double red = ang - rint(ang * kInvTwoPi) * kTwoPi;
     float s, c;
     __sincosf((float)red, &s, &c);
+    s *= c_q4_fp8_yarn[3];
+    c *= c_q4_fp8_yarn[3];
     float r0 = x0 * c - x1 * s;
     float r1 = x1 * c + x0 * s;
     x0 = r0;

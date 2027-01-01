@@ -986,6 +986,9 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
         throw std::runtime_error("--tp-size > 1 is only supported on the CUDA backend");
     }
     cfg = Qwen4Config::load(model_dir + "/config.json");
+    if (const char* why = cfg.cuda_only_reason()) {
+        throw std::runtime_error(std::string("this model needs the CUDA backend (ROCm does not support ") + why + ")");
+    }
     if (const char* qb = std::getenv("WARPGRID_Q4_QSA_BUDGET")) {
         int b = std::atoi(qb);
         if (b >= 256) cfg.indexer_budget = b;

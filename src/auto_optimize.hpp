@@ -788,7 +788,8 @@ inline ModelProfile probe_model(const std::string& model_path, const std::string
                 if (is_ds41 && mp.quant_method == "exl3") {
                     mp.arch = ModelArch::DeepSeekV41Exl3;
                     mp.is_moe = true;
-                } else if (mt == "qwen4_moe" || mt == "qwen4_moe_text" || mt == "qwen4" || detail::icontains(archs, "Qwen4Moe")) {
+                } else if (ink::classify_arch(mt) == ink::ModelFamily::Qwen4 || detail::icontains(archs, "Qwen4Moe") ||
+                           detail::icontains(archs, "AgnesMoe") || detail::icontains(archs, "AgnesPro")) {
                     mp.arch = ModelArch::Qwen4;
                     mp.is_moe = true;
                 } else if (mt == "ergo" || detail::icontains(archs, "ErgoForCausalLM")) {

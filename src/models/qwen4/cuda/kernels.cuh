@@ -7,6 +7,10 @@
 
 namespace ink {
 
+// Loads the per-model YaRN constants (identity for non-YaRN checkpoints) onto the current device.
+void set_qwen4_rope_yarn(float delta, float low, float inv_span, float mscale);
+void set_qwen4_rope_yarn_fp8(float delta, float low, float inv_span, float mscale);
+
 struct RdmaCtrlBlock;
 
 // Multi-block GPU-driven RDMA BF16 exchange (copies buf -> send slot, signals & waits for peer recv slot)
@@ -164,8 +168,9 @@ void launch_qwen4_ple_ngram_lookup(
     const int64_t* d_head_offsets,      // [16]
     const uint8_t* const* d_shard_ptrs, // [128]
     int64_t rows_per_shard, float weight_scale,
-    __nv_bfloat16* d_out, // [T, 2048]
-    cudaStream_t stream);
+    __nv_bfloat16* d_out, // [T, 16 * head_dim]
+    cudaStream_t stream,
+    int head_dim = 128);
 
 /** Converts PLE rows already gathered on the host, [T][16][128] FP8 E4M3, to the [T, 2048] BF16 the lookup writes. */
 void launch_qwen4_ple_staged_rows(const uint8_t* d_rows, int T, float weight_scale, __nv_bfloat16* d_out,
@@ -196,7 +201,7 @@ void launch_qwen4_ple_ngram_lookup_batch(
     const int64_t* d_head_offsets,
     const uint8_t* const* d_shard_ptrs,
     int64_t rows_per_shard, float weight_scale,
-    __nv_bfloat16* d_out, cudaStream_t stream);
+    __nv_bfloat16* d_out, cudaStream_t stream, int head_dim = 128);
 
 // Batched PLE dilated conv1d + SiLU + residual add across B slots (CUDA-graph capturable)
 void launch_qwen4_dilated_conv1d_silu_add_batch(

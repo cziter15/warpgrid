@@ -9,6 +9,38 @@
 
 namespace ink {
 
+// YaRN frequency scaling for the partial RoPE: inv_freq[pair] *= 1 + ramp * delta, where
+// ramp = clamp((pair - low) * inv_span, 0, 1). cos/sin are scaled by mscale. Default = identity.
+struct Qwen4RopeYarn {
+    float delta = 0.0f;
+    float low = 0.0f;
+    float inv_span = 0.0f;
+    float mscale = 1.0f;
+
+    bool active() const { return delta != 0.0f || mscale != 1.0f; }
+
+    static Qwen4RopeYarn make(float theta, int rotary_dim, float factor, int original_max_pos) {
+        Qwen4RopeYarn y;
+        if (factor <= 1.0f || rotary_dim < 2 || original_max_pos <= 0 || theta <= 1.0f) return y;
+        auto correction_dim = [&](double rotations) {
+            return rotary_dim * std::log(original_max_pos / (rotations * 2.0 * 3.14159265358979323846)) /
+                   (2.0 * std::log((double)theta));
+        };
+        const int low = std::max(0, (int)std::floor(correction_dim(32.0)));
+        const int high = std::min(rotary_dim - 1, (int)std::ceil(correction_dim(1.0)));
+        y.delta = 1.0f / factor - 1.0f;
+        y.low = (float)low;
+        y.inv_span = 1.0f / (high > low ? (float)(high - low) : 0.001f);
+        y.mscale = 0.1f * std::log(factor) + 1.0f;
+        return y;
+    }
+
+    float inv_freq(float theta, int pair, int rotary_dim) const {
+        const float ramp = std::min(1.0f, std::max(0.0f, ((float)pair - low) * inv_span));
+        return std::pow(theta, -2.0f * (float)pair / (float)rotary_dim) * (1.0f + ramp * delta);
+    }
+};
+
 struct Qwen4Config {
     int vocab_size = 248320;
     int hidden_size = 2048;
@@ -42,6 +74,8 @@ struct Qwen4Config {
     float partial_rotary_factor = 0.25f;
     float rope_theta = 10000000.0f;
     int rotary_dim = 64; // head_dim * partial_rotary_factor
+    float yarn_factor = 1.0f; // > 1 when rope_type == "yarn" (Agnes-3.1-Pro)
+    int yarn_original_max_position_embeddings = 0;
 
     int indexer_budget = 2048;
     int indexer_compress_ratio = 4;
@@ -133,9 +167,35 @@ struct Qwen4Config {
         return p;
     }
 
+    // Agnes-3.1 (Flash / Pro) is the Qwen4 architecture with renamed model_type / layer_types.
+    // Agnes-3.0 ("agnes") uses a different layout and is deliberately not matched.
     static bool is_qwen4_model_dir(const std::string& model_dir) {
         return cfg::is_model_dir_matching(
-            model_dir, {"qwen4_moe", "qwen4_moe_text"}, {}, {"Qwen4Moe"}, false);
+            model_dir,
+            {"qwen4_moe", "qwen4_moe_text", "agnes_moe", "agnes_moe_text", "agnes_pro", "agnes_pro_text"},
+            {}, {"Qwen4Moe", "AgnesMoe", "AgnesPro"}, false);
+    }
+
+    // Default API model name for a Qwen4-backend checkpoint directory.
+    static std::string default_served_name(const std::string& model_dir) {
+        if (cfg::is_model_dir_matching(model_dir, {"agnes_pro", "agnes_pro_text"}, {}, {"AgnesPro"}, false))
+            return "Agnes-3.1-Pro";
+        if (cfg::is_model_dir_matching(model_dir, {"agnes_moe", "agnes_moe_text"}, {}, {"AgnesMoe"}, false))
+            return "Agnes-3.1-Flash";
+        return "Qwen4-35B-A3B";
+    }
+
+    Qwen4RopeYarn rope_yarn() const {
+        return Qwen4RopeYarn::make(rope_theta, rotary_dim, yarn_factor, yarn_original_max_position_embeddings);
+    }
+
+    // Features that only the CUDA backend implements; nullptr when every backend can run the model.
+    const char* cuda_only_reason() const {
+        if (num_experts > 256) return "more than 256 MoE experts";
+        if (num_experts_per_tok > 8) return "MoE top-k above 8";
+        if (yarn_factor > 1.0f) return "YaRN rope scaling";
+        if (ple_embed_dim != 2048) return "PLE embedding width other than 2048";
+        return nullptr;
     }
 
     static Qwen4Config load(const std::string& path) {
@@ -159,7 +219,7 @@ struct Qwen4Config {
         int interval = cfg::get_int(tc, "full_attention_interval", 4);
         c.is_linear_layer = cfg::parse_layer_type_mask(
             tc, "layer_types", c.num_hidden_layers, "linear_attention",
-            [interval](int i) { return ((i + 1) % interval != 0); });
+            [interval](int i) { return ((i + 1) % interval != 0); }, "agnes_delta_attention");
 
         c.linear_conv_kernel_dim = cfg::get_int(tc, "linear_conv_kernel_dim", c.linear_conv_kernel_dim);
         c.linear_num_key_heads = cfg::get_int(tc, "linear_num_key_heads", c.linear_num_key_heads);
@@ -173,6 +233,13 @@ struct Qwen4Config {
         c.head_dim = cfg::get_int(tc, "head_dim", c.head_dim);
         cfg::read_rope_params(tc, c.rope_theta, &c.partial_rotary_factor);
         c.rotary_dim = (int)std::round((double)c.head_dim * (double)c.partial_rotary_factor);
+        if (const auto* rp = cfg::get_object(tc, "rope_parameters")) {
+            if (cfg::get_str(*rp, "rope_type", "default") == "yarn") {
+                c.yarn_factor = cfg::get_float(*rp, "factor", c.yarn_factor);
+                c.yarn_original_max_position_embeddings =
+                    cfg::get_int(*rp, "original_max_position_embeddings", c.max_position_embeddings);
+            }
+        }
 
         c.indexer_budget = cfg::get_int(tc, "indexer_budget", c.indexer_budget);
         c.indexer_compress_ratio = cfg::get_int(tc, "indexer_compress_ratio", c.indexer_compress_ratio);

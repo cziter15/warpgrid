@@ -939,7 +939,7 @@ void Qwen4Model::run_ple_ngram_lookup_single(const Qwen4PLEWeights& ple, const i
             d_tokens, T, cfg.eos_token_id, slots[slot_id].ple_tok_hist,
             ple.d_layer_multipliers, ple.d_head_vocab_sizes, ple.d_head_offsets,
             ple.d_shard_ptrs, ple.rows_per_shard, ple.ngram_weight_scale,
-            d_ple_emb, stream);
+            d_ple_emb, stream, cfg.ple_embed_dim / 16);
         return;
     }
     if (slot_id < 0 || slot_id >= (int)h_ple_tok_hist.size()) {
@@ -1084,7 +1084,7 @@ void Qwen4Model::run_ple_ngram_lookup_batch(const Qwen4PLEWeights& ple, const in
             d_tokens, B, L, cfg.eos_token_id, d_batch_ple_hist_ptrs,
             ple.d_layer_multipliers, ple.d_head_vocab_sizes, ple.d_head_offsets,
             ple.d_shard_ptrs, ple.rows_per_shard, ple.ngram_weight_scale,
-            d_ple_emb, stream);
+            d_ple_emb, stream, cfg.ple_embed_dim / 16);
         return;
     }
     if (ple.fitq2_mode && ple.fitq2_bf16_shards) {
@@ -1386,6 +1386,8 @@ void Qwen4Model::allreduce_hc_inject_rmsnorm(
 void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, int n_slots) {
     auto t0 = std::chrono::steady_clock::now();
     cfg = Qwen4Config::load(model_dir + "/config.json");
+    const Qwen4RopeYarn yarn = cfg.rope_yarn();
+    set_qwen4_rope_yarn(yarn.delta, yarn.low, yarn.inv_span, yarn.mscale);
     if (const char* qb = std::getenv("WARPGRID_Q4_QSA_BUDGET")) {
         int b = std::atoi(qb);
         if (b >= 256) cfg.indexer_budget = b;
@@ -2805,6 +2807,11 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
             lw.ple.norm_query = load_bf16(pp + ".norm_query.weight");
 
             std::string ep = pp + ".ple_embedding";
+            const std::string shard0 = ep + ".ngram_embedding.shard_0.weight";
+            if (st.has(shard0) && st.info(shard0).dtype != "F8_E4M3") {
+                throw std::runtime_error("Qwen4Model PLE n-gram table must be F8_E4M3, got " +
+                                         st.info(shard0).dtype + " (quantize the checkpoint first): " + shard0);
+            }
             if (st.has(ep + ".ngram_embedding.weight_scale")) {
                 const auto& ws_info = st.info(ep + ".ngram_embedding.weight_scale");
                 if (ws_info.dtype == "BF16" && ws_info.nbytes == 2u) {
@@ -5886,7 +5893,7 @@ void Qwen4Model::capture_tiered_decode_graphs(int slot_id) {
                             d_tokens, 1, cfg.eos_token_id, sl.ple_tok_hist,
                             lw.ple.d_layer_multipliers, lw.ple.d_head_vocab_sizes, lw.ple.d_head_offsets,
                             lw.ple.d_shard_ptrs, lw.ple.rows_per_shard, lw.ple.ngram_weight_scale,
-                            d_ple_emb, stream);
+                            d_ple_emb, stream, cfg.ple_embed_dim / 16);
                     }
                     linear_proj(1, hc_D, cfg.ple_embed_dim, d_ple_emb, lw.ple.key_proj, lw.ple.key_proj_fp4, d_ple_key);
                     launch_qwen4_rmsnorm(d_ple_key, lw.ple.norm_key, d_ple_key, 1, hc_D, D, cfg.rms_norm_eps, stream);

@@ -231,7 +231,9 @@ inline std::string retired_model_reason(const std::string& arch_raw,
 inline ModelFamily classify_arch(const std::string& arch) {
     if (!retired_model_reason(arch).empty()) return ModelFamily::Unknown;
     if (arch == "inkling2" || arch == "inkling2_loop" || arch == "inkling") return ModelFamily::Inkling2;
-    if (arch == "qwen4_moe" || arch == "qwen4_moe_text" || arch == "qwen4") return ModelFamily::Qwen4;
+    if (arch == "qwen4_moe" || arch == "qwen4_moe_text" || arch == "qwen4" ||
+        arch == "agnes_moe" || arch == "agnes_moe_text" || arch == "agnes_pro" || arch == "agnes_pro_text")
+        return ModelFamily::Qwen4;
     if (arch == "ergo") return ModelFamily::Ergo;
     if (arch == "muse_glimmer" || arch == "muse_glimmer_text") return ModelFamily::MuseGlimmer;
     if (arch == "glm_loop" || arch == "glm_loop_text") return ModelFamily::GlmLoop;
@@ -286,7 +288,8 @@ inline ModelFamilyInfo detect_from_config_json(const json::Value& root, const st
     info.family = classify_arch(mt);
     if (info.family == ModelFamily::Unknown) {
         if (detail::icontains(archs, "Inkling2")) info.family = ModelFamily::Inkling2;
-        else if (detail::icontains(archs, "Qwen4Moe")) info.family = ModelFamily::Qwen4;
+        else if (detail::icontains(archs, "Qwen4Moe") || detail::icontains(archs, "AgnesMoe") ||
+                 detail::icontains(archs, "AgnesPro")) info.family = ModelFamily::Qwen4;
         else if (detail::icontains(archs, "ErgoForCausalLM")) info.family = ModelFamily::Ergo;
         else if (detail::icontains(archs, "MuseGlimmer")) info.family = ModelFamily::MuseGlimmer;
         else if (detail::icontains(archs, "GlmLoop")) info.family = ModelFamily::GlmLoop;
@@ -308,7 +311,8 @@ inline ModelFamilyInfo detect_from_config_json(const json::Value& root, const st
     info.hybrid_linear_attention = (tc.contains("layer_types") && tc["layer_types"].is_array() &&
                                     tc["layer_types"].arr.size() > 0 &&
                                     tc["layer_types"].arr[0].is_string() &&
-                                    tc["layer_types"].arr[0].as_str() == "linear_attention");
+                                    (tc["layer_types"].arr[0].as_str() == "linear_attention" ||
+                                     tc["layer_types"].arr[0].as_str() == "agnes_delta_attention"));
     const json::Value* rs = nullptr;
     if (tc.contains("rope_scaling") && tc["rope_scaling"].is_object()) rs = &tc["rope_scaling"];
     if (rs) {

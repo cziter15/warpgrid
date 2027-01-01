@@ -12,6 +12,8 @@
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <stdexcept>
+#include <string>
 
 namespace ink {
 
@@ -2215,10 +2217,11 @@ __global__ void qwen4_ple_ngram_lookup_kernel(
     const uint8_t* const* __restrict__ d_shard_ptrs,
     int64_t rows_per_shard, float weight_scale,
     __nv_bfloat16* __restrict__ d_out) {
-    // Grid: (T, 16), Block: 128 threads (1 head_dim_per_ngram = 128)
+    // Grid: (T, 16), Block: head_dim threads (ple_embed_dim / 16: 128 for Flash, 160 for Agnes Pro)
     int t = blockIdx.x;
     int h = blockIdx.y;
     int d = threadIdx.x;
+    const size_t head_dim = blockDim.x;
 
     // Fetch token history at positions [t+2, t+1, t] in [hist0, hist1, tok[0..T-1]]
     auto get_hist = [&](int idx) -> int64_t {
@@ -2247,9 +2250,9 @@ __global__ void qwen4_ple_ngram_lookup_kernel(
     int64_t shard = global_row / rows_per_shard;
     int64_t local_row = global_row % rows_per_shard;
 
-    uint8_t q8 = d_shard_ptrs[shard][local_row * 128 + d];
+    uint8_t q8 = d_shard_ptrs[shard][local_row * head_dim + d];
     float val = q4_fp8_e4m3_to_f32(q8) * weight_scale;
-    d_out[(size_t)t * 2048 + h * 128 + d] = __float2bfloat16(val);
+    d_out[((size_t)t * 16 + h) * head_dim + d] = __float2bfloat16(val);
 }
 
 __global__ void qwen4_ple_update_hist_kernel(
@@ -2273,9 +2276,9 @@ void launch_qwen4_ple_ngram_lookup(
     const int64_t* d_head_offsets,
     const uint8_t* const* d_shard_ptrs,
     int64_t rows_per_shard, float weight_scale,
-    __nv_bfloat16* d_out, cudaStream_t stream) {
+    __nv_bfloat16* d_out, cudaStream_t stream, int head_dim) {
     dim3 grid(T, 16);
-    qwen4_ple_ngram_lookup_kernel<<<grid, 128, 0, stream>>>(
+    qwen4_ple_ngram_lookup_kernel<<<grid, head_dim, 0, stream>>>(
         d_tokens, T, eos_token_id, d_slot_tok_hist,
         d_layer_multipliers, d_head_vocab_sizes, d_head_offsets,
         d_shard_ptrs, rows_per_shard, weight_scale, d_out);
@@ -2418,9 +2421,9 @@ __global__ void qwen4_ple_ngram_lookup_batch_kernel(
     int64_t shard = global_row / rows_per_shard;
     int64_t local_row = global_row % rows_per_shard;
 
-    uint8_t q8 = d_shard_ptrs[shard][local_row * 128 + d];
+    uint8_t q8 = d_shard_ptrs[shard][local_row * blockDim.x + d];
     float val = q4_fp8_e4m3_to_f32(q8) * weight_scale;
-    d_out[(size_t)bl * 2048 + h * 128 + d] = __float2bfloat16(val);
+    d_out[((size_t)bl * 16 + h) * blockDim.x + d] = __float2bfloat16(val);
 }
 
 __global__ void qwen4_ple_update_hist_batch_kernel(
@@ -2447,9 +2450,9 @@ void launch_qwen4_ple_ngram_lookup_batch(
     const int64_t* d_head_offsets,
     const uint8_t* const* d_shard_ptrs,
     int64_t rows_per_shard, float weight_scale,
-    __nv_bfloat16* d_out, cudaStream_t stream) {
+    __nv_bfloat16* d_out, cudaStream_t stream, int head_dim) {
     dim3 grid(B * L, 16);
-    qwen4_ple_ngram_lookup_batch_kernel<<<grid, 128, 0, stream>>>(
+    qwen4_ple_ngram_lookup_batch_kernel<<<grid, head_dim, 0, stream>>>(
         d_tokens, B, L, eos_token_id, d_slot_hist_ptrs,
         d_layer_multipliers, d_head_vocab_sizes, d_head_offsets,
         d_shard_ptrs, rows_per_shard, weight_scale, d_out);
@@ -3914,12 +3917,23 @@ void launch_qwen4_rmsnorm_gated(
 // ---------------------------------------------------------------------------
 // 5. Full Attention Q/K Prep + Partial RoPE + KV Cache + QSA Indexer
 // ---------------------------------------------------------------------------
+// YaRN {delta, low, inv_span, mscale}; see Qwen4RopeYarn. Defaults are identity.
+__constant__ float c_q4_yarn[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+
+void set_qwen4_rope_yarn(float delta, float low, float inv_span, float mscale) {
+    const float v[4] = {delta, low, inv_span, mscale};
+    cudaError_t e = cudaMemcpyToSymbol(c_q4_yarn, v, sizeof(v));
+    if (e != cudaSuccess) throw std::runtime_error(std::string("set_qwen4_rope_yarn: ") + cudaGetErrorString(e));
+    set_qwen4_rope_yarn_fp8(delta, low, inv_span, mscale);
+}
+
 __device__ __forceinline__ void q4_apply_rope_pair(
     float& x0, float& x1, int pair_idx, int pos, int rotary_dim, float rope_theta) {
     float freq = powf(rope_theta, -2.0f * (float)pair_idx / (float)rotary_dim);
+    freq *= 1.0f + fminf(1.0f, fmaxf(0.0f, ((float)pair_idx - c_q4_yarn[1]) * c_q4_yarn[2])) * c_q4_yarn[0];
     float ang = (float)pos * freq;
-    float c = cosf(ang);
-    float s = sinf(ang);
+    float c = cosf(ang) * c_q4_yarn[3];
+    float s = sinf(ang) * c_q4_yarn[3];
     float r0 = x0 * c - x1 * s;
     float r1 = x1 * c + x0 * s;
     x0 = r0;
@@ -5917,15 +5931,15 @@ __global__ void qwen4_moe_router_kernel(
     float* __restrict__ topk_weights,
     int E, int K, bool norm_topk_prob) {
     int t = blockIdx.x;
-    int tid = threadIdx.x; // 256 threads for E=256
-    __shared__ float s_prob[256];
+    int tid = threadIdx.x; // 256 threads for E<=256, 512 for E<=512
+    __shared__ float s_prob[512];
     __shared__ float smem[32];
 
     float val = (tid < E) ? __bfloat162float(logits[(size_t)t * E + tid]) : -FLT_MAX;
     // Max reduce
     s_prob[tid] = val;
     __syncthreads();
-    for (int s = 128; s > 0; s >>= 1) {
+    for (int s = blockDim.x >> 1; s > 0; s >>= 1) {
         if (tid < s && s_prob[tid + s] > s_prob[tid]) s_prob[tid] = s_prob[tid + s];
         __syncthreads();
     }
@@ -6048,7 +6062,7 @@ void launch_qwen4_moe_router(
         qwen4_moe_router_warp256_kernel<<<T, 32, 0, stream>>>(logits, topk_ids, topk_weights, E, K, norm_topk_prob);
         return;
     }
-    qwen4_moe_router_kernel<<<T, 256, 0, stream>>>(logits, topk_ids, topk_weights, E, K, norm_topk_prob);
+    qwen4_moe_router_kernel<<<T, (E <= 256) ? 256 : 512, 0, stream>>>(logits, topk_ids, topk_weights, E, K, norm_topk_prob);
 }
 
 // SPEC-20B: Standalone T=1 zero-sync mapped pinned host handoff kernel (1 block x 256 threads).

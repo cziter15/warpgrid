@@ -415,13 +415,15 @@ inline std::vector<bool> parse_layer_type_mask(
     const char* key,
     int num_layers,
     const char* match_type,
-    FallbackFn&& fallback_fn) {
+    FallbackFn&& fallback_fn,
+    const char* match_alias = nullptr) {
     const int n = std::max(0, num_layers);
     std::vector<bool> mask(static_cast<size_t>(n), false);
     if (obj.contains(key) && obj[key].is_array()) {
         const auto& arr = obj[key].arr;
         for (int i = 0; i < n && i < static_cast<int>(arr.size()); ++i) {
-            mask[static_cast<size_t>(i)] = (arr[static_cast<size_t>(i)].as_str() == match_type);
+            const std::string type = arr[static_cast<size_t>(i)].as_str();
+            mask[static_cast<size_t>(i)] = type == match_type || (match_alias != nullptr && type == match_alias);
         }
     } else {
         for (int i = 0; i < n; ++i) {

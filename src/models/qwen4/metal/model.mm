@@ -6531,6 +6531,9 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
     @autoreleasepool {
         auto t0 = std::chrono::steady_clock::now();
         cfg = Qwen4Config::load(model_dir + "/config.json");
+        if (const char* why = cfg.cuda_only_reason()) {
+            throw std::runtime_error(std::string("this model needs the CUDA backend (Metal does not support ") + why + ")");
+        }
         if (const char* qb = std::getenv("WARPGRID_Q4_QSA_BUDGET")) {
             int b = std::atoi(qb);
             if (b >= 256) cfg.indexer_budget = b;

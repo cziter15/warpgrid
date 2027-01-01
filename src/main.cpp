@@ -3478,7 +3478,7 @@ int main(int argc, char** argv) {
         }
 #endif
         if (ink::Qwen4Config::is_qwen4_model_dir(model_dir)) {
-            if (served_name == "Inkling-2-Mini") served_name = "Qwen4-35B-A3B";
+            if (served_name == "Inkling-2-Mini") served_name = ink::Qwen4Config::default_served_name(model_dir);
             ink::Tokenizer tok;
             std::string tok_path;
             std::string tk_model_path;

@@ -78,6 +78,8 @@ This builds a single standalone binary: `./warpgrid` (and runs the portable C++2
 
 For Qwen4 NVFP4 on a Radeon RX 7900 XT, see [ROCm prefill and streamed KV on gfx1100](docs/QWEN4_RDNA3_PREFILL.md).
 
+**Agnes 3.1 (experimental, not yet run with real weights):** `Agnes-3.1-Flash` is detected by the Qwen4 backend on CUDA, ROCm and Metal; `Agnes-3.1-Pro` is CUDA only. As with Qwen4, MoE experts must be pre-quantized (NVFP4 or block FP8) and the n-gram table must be `F8_E4M3`, so the official BF16 checkpoints do not load as-is.
+
 > **Looking for per-platform & per-model launch scripts?** See **[RECIPES.md](RECIPES.md)** and [`recipes/`](recipes/) for ready-to-run `DeepSeek-V4.1-Flash`, `Qwen4-35B-A3B`, and `Inkling-2-Mini` launchers across **2× DGX Spark (`TP=2`)**, **RTX PRO 6000 Blackwell**, **AMD MI350X (ROCm)**, **Apple M5 Max 128 GB**, and **Apple M4 Mac mini 16 GB** (including the 100%-RAM-resident `Qwen4-35B-A3B-Q2` recipe and `omp` / `pi.dev` client configs).
 
 ```bash

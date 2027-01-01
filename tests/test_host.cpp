@@ -1476,6 +1476,52 @@ static void test_vision_webp_decode_and_error_handling() {
     EXPECT_TRUE(!ink::decode_data_url_rgb(encode_b64(corrupt_vp8), encoded, rgb, w, h));
 }
 
+static void test_agnes31_config_detection_and_yarn() {
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("warpgrid_test_agnes_" + std::to_string((int)getpid()));
+    std::filesystem::create_directories(dir);
+    const std::string cfg_path = (dir / "config.json").string();
+    auto write = [&](const std::string& json) { std::ofstream(cfg_path) << json; };
+
+    write(R"({"model_type": "agnes_moe", "architectures": ["AgnesMoeForConditionalGeneration"],
+        "text_config": {"model_type": "agnes_moe_text", "num_hidden_layers": 4, "num_experts": 256,
+        "num_experts_per_tok": 8, "ple_embed_dim": 2048,
+        "layer_types": ["agnes_delta_attention", "agnes_delta_attention", "agnes_delta_attention",
+                        "agnes_global_attention"]}})");
+    EXPECT_TRUE(ink::Qwen4Config::is_qwen4_model_dir(dir.string()));
+    EXPECT_EQ(ink::Qwen4Config::default_served_name(dir.string()), std::string("Agnes-3.1-Flash"));
+    const auto flash = ink::Qwen4Config::load(cfg_path);
+    EXPECT_EQ(flash.num_linear_layers(), 3);
+    EXPECT_TRUE(!flash.is_linear(3));
+    EXPECT_TRUE(flash.cuda_only_reason() == nullptr);
+    EXPECT_TRUE(!flash.rope_yarn().active());
+
+    write(R"({"model_type": "agnes_pro", "architectures": ["AgnesProForConditionalGeneration"],
+        "text_config": {"model_type": "agnes_pro_text", "num_experts": 512, "num_experts_per_tok": 10,
+        "ple_embed_dim": 2560, "head_dim": 256,
+        "rope_parameters": {"rope_type": "yarn", "rope_theta": 10000000, "partial_rotary_factor": 0.25,
+                            "factor": 4.0, "original_max_position_embeddings": 262144}}})");
+    EXPECT_TRUE(ink::Qwen4Config::is_qwen4_model_dir(dir.string()));
+    EXPECT_EQ(ink::Qwen4Config::default_served_name(dir.string()), std::string("Agnes-3.1-Pro"));
+    const auto pro = ink::Qwen4Config::load(cfg_path);
+    EXPECT_TRUE(pro.cuda_only_reason() != nullptr);
+    const auto yarn = pro.rope_yarn();
+    EXPECT_EQ(yarn.low, 14.0f);
+    EXPECT_EQ(yarn.inv_span, 1.0f / 8.0f);  // high = 22
+    EXPECT_TRUE(std::fabs(yarn.mscale - 1.1386294f) < 1e-5f);
+    // Pairs up to `low` keep the trained frequency; pairs from `high` on are stretched by 1/factor.
+    const float base14 = std::pow(1e7f, -28.0f / 64.0f);
+    const float base22 = std::pow(1e7f, -44.0f / 64.0f);
+    EXPECT_TRUE(std::fabs(yarn.inv_freq(1e7f, 14, 64) - base14) < base14 * 1e-5f);
+    EXPECT_TRUE(std::fabs(yarn.inv_freq(1e7f, 22, 64) - base22 / 4.0f) < base22 * 1e-5f);
+
+    write(R"({"model_type": "agnes", "architectures": ["AgnesForConditionalGeneration"]})");
+    EXPECT_TRUE(!ink::Qwen4Config::is_qwen4_model_dir(dir.string()));
+
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+
 static void test_qwen4_vision_config_preprocess_and_chat() {
     std::string cfg_path = (std::filesystem::temp_directory_path() /
                             ("warpgrid_test_qwen4_vis_" + std::to_string((int)getpid()) + ".json")).string();
@@ -19287,6 +19333,7 @@ int main(int argc, char** argv) {
     run_test("test_tokenizer_render_chat_multiturn_tool_calls", test_tokenizer_render_chat_multiturn_tool_calls);
     run_test("test_vision_preprocess_and_multimodal_render", test_vision_preprocess_and_multimodal_render);
     run_test("test_vision_webp_decode_and_error_handling", test_vision_webp_decode_and_error_handling);
+    run_test("test_agnes31_config_detection_and_yarn", test_agnes31_config_detection_and_yarn);
     run_test("test_qwen4_vision_config_preprocess_and_chat", test_qwen4_vision_config_preprocess_and_chat);
     run_test("test_tokenizer_bpe_roundtrip_synthetic", test_tokenizer_bpe_roundtrip_synthetic);
     run_test("test_tokenizer_encode_chat_literal_special_tokens", test_tokenizer_encode_chat_literal_special_tokens);
